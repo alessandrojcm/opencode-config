@@ -16,7 +16,7 @@ describe("db", () => {
       .all()
       .map((r) => r.name);
     expect(tables).toEqual(
-      expect.arrayContaining(["session", "turn", "tool_call", "friction", "retro_run", "policy"]),
+      expect.arrayContaining(["session", "turn", "tool_call", "friction"]),
     );
   });
 
@@ -106,23 +106,101 @@ describe("db", () => {
     expect(db.toolCallsP90ForAgent("nobody")).toBeUndefined();
   });
 
-  test("friction, retro_run and policy round-trip", async () => {
+  test("agent-reported issues list, resolve, dismiss and reopen", async () => {
     const db = await fresh();
-    db.upsertSession({ id: "s1", projectDir: "/p", now: 1 });
+    db.upsertSession({ id: "s1", projectDir: "/p", title: "Fix it", now: 1 });
     const t = db.openTurn("s1", 10);
-    db.closeTurn(t, "interrupted", 20);
     db.insertFriction({ sessionId: "s1", turnId: t, source: "rule", type: "interrupted", severity: "medium", evidence: "x" });
-    const run = db.insertRun({ sessionId: "s1", trigger: "manual", model: "m", status: "ok", summary: "s", tokens: 1 });
-    db.insertFriction({ sessionId: "s1", turnId: t, source: "llm", type: "user_correction", severity: "high", evidence: "e", rootCause: "r", fixTarget: "agents_md", fixSuggestion: "do x", runId: run });
-    expect(db.frictionForSession("s1")).toHaveLength(2);
-    expect(db.latestRun("s1")?.id).toBe(run);
-    expect(db.run(run)?.session_id).toBe("s1");
-    expect(db.frictionForRun(run)).toHaveLength(1);
+    const a = db.insertFriction({ sessionId: "s1", turnId: t, source: "agent", type: "tool_error", severity: "high", evidence: "grep crashed", fixTarget: "tool" });
+    const b = db.insertFriction({ sessionId: "s2", source: "agent", type: "instruction_gap", severity: "low", evidence: "no docs" });
 
-    db.setPolicy("/p", "always");
-    expect(db.policy("/p")).toBe("always");
-    db.setPolicy("/p", "ask");
-    expect(db.policy("/p")).toBeUndefined();
+    // Rule hits never appear in the issue list.
+    expect(db.issues().map((i) => i.id).sort()).toEqual([a, b].sort());
+    const first = db.issues({ sessionId: "s1" });
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({ id: a, status: "open", session_title: "Fix it", project_dir: "/p", turn_idx: 0 });
+    // An issue from a session with no row (unknown to this db) is still listed.
+    expect(db.issues({ sessionId: "s2" })[0]).toMatchObject({ id: b, session_title: null });
+    expect(db.openIssueCounts()).toEqual({ s1: 1, s2: 1 });
+
+    expect(db.setIssueStatus(a, "resolved", "added AGENTS.md note")).toBe(true);
+    expect(db.friction(a)).toMatchObject({ status: "resolved", resolution: "added AGENTS.md note" });
+    expect(db.friction(a)?.resolved_at).toBeGreaterThan(0);
+    expect(db.setIssueStatus(b, "dismissed")).toBe(true);
+    expect(db.issues()).toHaveLength(0);
+    expect(db.issues({ status: "all" })).toHaveLength(2);
+    expect(db.issues({ status: "resolved" }).map((i) => i.id)).toEqual([a]);
+    expect(db.openIssueCounts()).toEqual({});
+
+    expect(db.setIssueStatus(a, "open")).toBe(true);
+    expect(db.friction(a)).toMatchObject({ status: "open", resolved_at: null });
+    expect(db.readonlyQuery("select id from v_open_issues")).toEqual([{ id: a }]);
+
+    // Only agent rows can be resolved; unknown ids report not found.
+    const rule = db.frictionForSession("s1").find((f) => f.source === "rule")!;
+    expect(db.setIssueStatus(rule.id, "resolved")).toBe(false);
+    expect(db.setIssueStatus("missing", "resolved")).toBe(false);
+  });
+
+  test("issues filter by project, list projects with counts, and link fix sessions", async () => {
+    const db = await fresh();
+    db.upsertSession({ id: "s1", projectDir: "/a", now: 1 });
+    db.upsertSession({ id: "s2", projectDir: "/b", now: 1 });
+    const a1 = db.insertFriction({ sessionId: "s1", source: "agent", type: "tool_error", severity: "high", evidence: "a1" });
+    const a2 = db.insertFriction({ sessionId: "s1", source: "agent", type: "other", severity: "low", evidence: "a2" });
+    db.insertFriction({ sessionId: "s2", source: "agent", type: "other", severity: "low", evidence: "b1" });
+    db.insertFriction({ sessionId: "s2", source: "rule", type: "flailing", severity: "high" });
+    db.setIssueStatus(a2, "resolved");
+
+    expect(db.issues({ projectDir: "/a" }).map((i) => i.id)).toEqual([a1]);
+    expect(db.issues({ projectDir: "/a", status: "all" })).toHaveLength(2);
+    expect(db.issues({ projectDir: "/nowhere" })).toEqual([]);
+    expect(db.issueProjects()).toEqual([
+      { project_dir: "/a", open: 1, total: 2 },
+      { project_dir: "/b", open: 1, total: 1 },
+    ]);
+
+    expect(db.issueForFixSession("fix1")).toBeUndefined();
+    expect(db.linkFixSession(a1, "fix1")).toBe(true);
+    expect(db.linkFixSession("missing", "fix1")).toBe(false);
+    expect(db.issueForFixSession("fix1")).toMatchObject({ id: a1, fix_session_id: "fix1", project_dir: "/a" });
+    expect(db.issue(a1)?.fix_session_id).toBe("fix1");
+    expect(db.readonlyQuery("select id, fix_session_id from v_open_issues order by id")).toEqual(
+      [{ id: a1, fix_session_id: "fix1" }, { id: db.issues({ projectDir: "/b" })[0]!.id, fix_session_id: null }].sort((x, y) => x.id.localeCompare(y.id)),
+    );
+  });
+
+  test("rule summary groups rule hits by type within the window", async () => {
+    const db = await fresh();
+    db.insertFriction({ sessionId: "s1", source: "rule", type: "flailing", severity: "high" });
+    db.insertFriction({ sessionId: "s2", source: "rule", type: "flailing", severity: "high" });
+    db.insertFriction({ sessionId: "s1", source: "rule", type: "blocked", severity: "medium" });
+    db.insertFriction({ sessionId: "s1", source: "agent", type: "tool_error", severity: "high" });
+    expect(db.ruleSummary().map(({ type, n, sessions }) => ({ type, n, sessions }))).toEqual([
+      { type: "flailing", n: 2, sessions: 2 },
+      { type: "blocked", n: 1, sessions: 1 },
+    ]);
+    expect(db.ruleSummary(Date.now() + 60_000)).toEqual([]);
+  });
+
+  test("migrates a retro-era friction table without losing rows", async () => {
+    const dir = `${import.meta.dir}/.tmp-${Date.now()}-migrate`;
+    const path = `${dir}/retro.db`;
+    await Bun.write(path, "");
+    const { Database } = await import("bun:sqlite");
+    const old = new Database(path);
+    old.exec(`create table friction (id text primary key, session_id text not null, turn_id text, source text not null,
+      type text not null, severity text not null, evidence text, root_cause text, fix_target text, fix_suggestion text,
+      run_id text, created integer not null);
+      insert into friction values ('fr_old', 's1', null, 'llm', 'user_correction', 'high', 'e', null, 'agents_md', 'x', 'run_1', 1);`);
+    old.close();
+
+    const db = await openDb(path);
+    db.migrate();
+    expect(db.friction("fr_old")).toMatchObject({ source: "llm", status: "open", resolution: null, fix_session_id: null });
+    expect(db.issues()).toHaveLength(0);
+    db.close();
+    await Bun.$`rm -rf ${dir}`.quiet();
   });
 
   test("readonly query rejects non-select", async () => {
@@ -151,7 +229,7 @@ describe("db", () => {
 
   test("views exist", async () => {
     const db = await fresh();
-    for (const v of ["v_worst_sessions", "v_tool_error_rates", "v_friction_by_type", "v_harness_fixes"]) {
+    for (const v of ["v_worst_sessions", "v_tool_error_rates", "v_friction_by_type", "v_harness_fixes", "v_open_issues"]) {
       expect(() => db.readonlyQuery(`select * from ${v}`)).not.toThrow();
     }
   });

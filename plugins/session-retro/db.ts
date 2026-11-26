@@ -1,9 +1,12 @@
 import { Database } from "bun:sqlite";
 
+import type { FixTarget, IssueStatus } from "./feedback.ts";
+
+export type { FixTarget, IssueStatus };
 export type Outcome = "succeeded" | "failed" | "interrupted";
 export type Severity = "low" | "medium" | "high";
-export type FrictionSource = "rule" | "llm";
-export type FixTarget = "agents_md" | "skill" | "prompt" | "permission" | "plugin" | "tool" | "none";
+/** `agent` rows come from the `report_issue` tool; `llm` rows are legacy retro findings (no longer written). */
+export type FrictionSource = "rule" | "llm" | "agent";
 /** Values SQLite can return from an ad-hoc read-only query. */
 export type SqlValue = string | number | bigint | Uint8Array | null;
 export type SqlResultRow = { readonly [column: string]: SqlValue };
@@ -62,19 +65,23 @@ export type FrictionRow = {
   fix_suggestion: string | null;
   run_id: string | null;
   created: number;
+  status: IssueStatus;
+  resolution: string | null;
+  resolved_at: number | null;
+  /** Session opened from /feedback to work on this issue. */
+  fix_session_id: string | null;
 };
 
-export type RunRow = {
-  id: string;
-  session_id: string;
-  ran_at: number;
-  trigger: string;
-  model: string | null;
-  tokens: number | null;
-  status: string;
-  summary: string | null;
-  raw_output: string | null;
+/** An agent-reported friction row joined with its session, as listed by `/feedback`. */
+export type IssueRow = FrictionRow & {
+  session_title: string | null;
+  project_dir: string | null;
+  turn_idx: number | null;
 };
+
+export type ProjectCountRow = { project_dir: string; open: number; total: number };
+
+export type RuleSummaryRow = { type: string; n: number; sessions: number; last: number };
 
 export type FrictionInput = {
   sessionId: string;
@@ -86,13 +93,13 @@ export type FrictionInput = {
   rootCause?: string;
   fixTarget?: FixTarget;
   fixSuggestion?: string;
-  runId?: string;
 };
 
 // Tables are additive (`if not exists`). Views are dropped and recreated on every migrate so that a
 // changed view definition reaches existing databases; `create view if not exists` would silently
-// keep the old one.
-const SCHEMA = `
+// keep the old one. Databases from the retro era keep their `retro_run` and `policy` tables and
+// `llm` friction rows; nothing writes them any more.
+const TABLES = `
 create table if not exists session (
   id text primary key,
   parent_id text,
@@ -145,24 +152,26 @@ create table if not exists friction (
   fix_target text,
   fix_suggestion text,
   run_id text,
-  created integer not null
+  created integer not null,
+  status text not null default 'open',
+  resolution text,
+  resolved_at integer,
+  fix_session_id text
 );
 create index if not exists friction_session_idx on friction(session_id);
-create table if not exists retro_run (
-  id text primary key,
-  session_id text not null,
-  ran_at integer not null,
-  trigger text not null,
-  model text,
-  tokens integer,
-  status text not null,
-  summary text,
-  raw_output text
-);
-create table if not exists policy (
-  project_dir text primary key,
-  policy text not null
-);
+`;
+
+// Columns added after the first release. `alter table add column` has no `if not exists`, so
+// migrate() checks table_info first.
+const ADDED_COLUMNS: ReadonlyArray<{ table: string; column: string; ddl: string }> = [
+  { table: "friction", column: "status", ddl: "status text not null default 'open'" },
+  { table: "friction", column: "resolution", ddl: "resolution text" },
+  { table: "friction", column: "resolved_at", ddl: "resolved_at integer" },
+  { table: "friction", column: "fix_session_id", ddl: "fix_session_id text" },
+];
+
+const VIEWS = `
+create index if not exists friction_source_status_idx on friction(source, status, created);
 
 drop view if exists v_worst_sessions;
 create view v_worst_sessions as
@@ -211,11 +220,20 @@ order by n desc;
 
 drop view if exists v_harness_fixes;
 create view v_harness_fixes as
-select f.fix_target, f.type, f.severity, f.fix_suggestion, f.root_cause, f.evidence,
+select f.id, f.source, f.status, f.fix_target, f.type, f.severity, f.fix_suggestion, f.root_cause, f.evidence,
        f.session_id, s.project_dir, s.title, f.created
 from friction f
 join session s on s.id = f.session_id
 where f.fix_target is not null and f.fix_target <> 'none'
+order by f.created desc;
+
+drop view if exists v_open_issues;
+create view v_open_issues as
+select f.id, f.type, f.severity, f.evidence, f.root_cause, f.fix_target, f.fix_suggestion,
+       f.session_id, s.title, s.project_dir, f.fix_session_id, f.created
+from friction f
+left join session s on s.id = f.session_id
+where f.source = 'agent' and f.status = 'open'
 order by f.created desc;
 `;
 
@@ -256,7 +274,12 @@ export async function openDb(path: string, options: { readonly?: boolean } = {})
     raw,
 
     migrate() {
-      raw.exec(SCHEMA);
+      raw.exec(TABLES);
+      for (const added of ADDED_COLUMNS) {
+        const columns = raw.query<{ name: string }, []>(`pragma table_info(${added.table})`).all();
+        if (!columns.some((c) => c.name === added.column)) raw.exec(`alter table ${added.table} add column ${added.ddl}`);
+      }
+      raw.exec(VIEWS);
     },
 
     close() {
@@ -413,8 +436,8 @@ export async function openDb(path: string, options: { readonly?: boolean } = {})
       const id = newId("fr");
       raw
         .query(
-          `insert into friction (id, session_id, turn_id, source, type, severity, evidence, root_cause, fix_target, fix_suggestion, run_id, created)
-           values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `insert into friction (id, session_id, turn_id, source, type, severity, evidence, root_cause, fix_target, fix_suggestion, created)
+           values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -427,7 +450,6 @@ export async function openDb(path: string, options: { readonly?: boolean } = {})
           input.rootCause ?? null,
           input.fixTarget ?? null,
           input.fixSuggestion ?? null,
-          input.runId ?? null,
           Date.now(),
         );
       return id;
@@ -437,72 +459,99 @@ export async function openDb(path: string, options: { readonly?: boolean } = {})
       return raw.query<FrictionRow, [string]>(`select * from friction where session_id = ? order by created`).all(sessionId);
     },
 
-    frictionForRun(runId: string): FrictionRow[] {
-      return raw.query<FrictionRow, [string]>(`select * from friction where run_id = ? order by created`).all(runId);
+    friction(id: string): FrictionRow | undefined {
+      return raw.query<FrictionRow, [string]>(`select * from friction where id = ?`).get(id) ?? undefined;
     },
 
-    ruleFrictionForSession(sessionId: string): FrictionRow[] {
+    /** Agent-reported issues, newest first. `status: "all"` includes resolved and dismissed ones. */
+    issues(filter: { status?: IssueStatus | "all"; sessionId?: string; projectDir?: string; limit?: number } = {}): IssueRow[] {
+      const status = filter.status ?? "open";
+      const session = filter.sessionId ?? "";
+      const project = filter.projectDir ?? "";
       return raw
-        .query<FrictionRow, [string]>(`select * from friction where session_id = ? and source = 'rule' order by created`)
-        .all(sessionId);
-    },
-
-    insertRun(input: {
-      sessionId: string;
-      trigger: string;
-      model?: string | null;
-      tokens?: number | null;
-      status: string;
-      summary?: string | null;
-      rawOutput?: string | null;
-    }): string {
-      const id = newId("run");
-      raw
-        .query(
-          `insert into retro_run (id, session_id, ran_at, trigger, model, tokens, status, summary, raw_output)
-           values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        .query<IssueRow, [string, string, string, string, string, string, number]>(
+          `select f.*, s.title as session_title, s.project_dir as project_dir, t.idx as turn_idx
+           from friction f
+           left join session s on s.id = f.session_id
+           left join turn t on t.id = f.turn_id
+           where f.source = 'agent'
+             and (? = 'all' or f.status = ?)
+             and (? = '' or f.session_id = ?)
+             and (? = '' or s.project_dir = ?)
+           order by f.created desc
+           limit ?`,
         )
-        .run(
-          id,
-          input.sessionId,
-          Date.now(),
-          input.trigger,
-          input.model ?? null,
-          input.tokens ?? null,
-          input.status,
-          input.summary ?? null,
-          input.rawOutput ?? null,
-        );
-      return id;
+        .all(status, status, session, session, project, project, filter.limit ?? 500);
     },
 
-    latestRun(sessionId: string): RunRow | undefined {
+    issue(id: string): IssueRow | undefined {
       return (
         raw
-          .query<RunRow, [string]>(`select * from retro_run where session_id = ? order by ran_at desc limit 1`)
-          .get(sessionId) ?? undefined
+          .query<IssueRow, [string]>(
+            `select f.*, s.title as session_title, s.project_dir as project_dir, t.idx as turn_idx
+             from friction f
+             left join session s on s.id = f.session_id
+             left join turn t on t.id = f.turn_id
+             where f.id = ? and f.source = 'agent'`,
+          )
+          .get(id) ?? undefined
       );
     },
 
-    run(id: string): RunRow | undefined {
-      return raw.query<RunRow, [string]>(`select * from retro_run where id = ?`).get(id) ?? undefined;
+    /** Projects with agent-reported issues, most open issues first. */
+    issueProjects(): ProjectCountRow[] {
+      return raw
+        .query<ProjectCountRow, []>(
+          `select coalesce(s.project_dir, '') as project_dir,
+                  sum(case when f.status = 'open' then 1 else 0 end) as open,
+                  count(*) as total
+           from friction f left join session s on s.id = f.session_id
+           where f.source = 'agent'
+           group by 1 order by open desc, total desc, project_dir`,
+        )
+        .all();
     },
 
-    setPolicy(projectDir: string, policy: "always" | "never" | "ask") {
-      if (policy === "ask") {
-        raw.query(`delete from policy where project_dir = ?`).run(projectDir);
-        return;
-      }
-      raw
-        .query(`insert into policy (project_dir, policy) values (?, ?) on conflict(project_dir) do update set policy = excluded.policy`)
-        .run(projectDir, policy);
+    /** Returns false when no agent-reported issue has this id. */
+    linkFixSession(id: string, sessionId: string): boolean {
+      return raw.query(`update friction set fix_session_id = ? where id = ? and source = 'agent'`).run(sessionId, id).changes > 0;
     },
 
-    policy(projectDir: string): "always" | "never" | undefined {
-      return (
-        raw.query<{ policy: "always" | "never" }, [string]>(`select policy from policy where project_dir = ?`).get(projectDir)
-          ?.policy ?? undefined
-      );
+    /** The issue a fix session was opened for, if any. */
+    issueForFixSession(sessionId: string): IssueRow | undefined {
+      const row = raw
+        .query<{ id: string }, [string]>(`select id from friction where fix_session_id = ? and source = 'agent' order by created desc limit 1`)
+        .get(sessionId);
+      return row ? api.issue(row.id) : undefined;
+    },
+
+    /** Count of open agent-reported issues per session. */
+    openIssueCounts(): Record<string, number> {
+      const rows = raw
+        .query<{ session_id: string; n: number }, []>(
+          `select session_id, count(*) as n from friction where source = 'agent' and status = 'open' group by session_id`,
+        )
+        .all();
+      return Object.fromEntries(rows.map((r) => [r.session_id, r.n]));
+    },
+
+    /** Returns false when no agent-reported issue has this id. */
+    setIssueStatus(id: string, status: IssueStatus, resolution?: string | null): boolean {
+      const result = raw
+        .query(`update friction set status = ?, resolution = ?, resolved_at = ? where id = ? and source = 'agent'`)
+        .run(status, resolution ?? null, status === "open" ? null : Date.now(), id);
+      return result.changes > 0;
+    },
+
+    /** Rule-detector hits grouped by type since `since` (epoch ms). */
+    ruleSummary(since = 0): RuleSummaryRow[] {
+      return raw
+        .query<RuleSummaryRow, [number]>(
+          `select type, count(*) as n, count(distinct session_id) as sessions, max(created) as last
+           from friction where source = 'rule' and created >= ?
+           group by type order by n desc`,
+        )
+        .all(since);
     },
 
     readonlyQuery(sql: string): SqlResultRow[] {

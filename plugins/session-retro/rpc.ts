@@ -1,124 +1,109 @@
 import { Rpc } from "@opencode/plugin/rpc";
+import { ISSUE_STATUSES } from "./feedback.ts";
 
-const sessionInput = {
-  type: "object",
-  properties: { sessionID: { type: "string" } },
-  required: ["sessionID"],
-  additionalProperties: false,
+const counts = { type: "object", additionalProperties: { type: "number" } } as const;
+const notFound = {
+  not_found: {
+    type: "object",
+    properties: { message: { type: "string" } },
+    required: ["message"],
+    additionalProperties: false,
+  },
 } as const;
 
-const empty = { type: "object", additionalProperties: false } as const;
-
-export const POLICIES = ["always", "never", "ask"] as const;
-export type Policy = (typeof POLICIES)[number];
-
-export type PendingSession = {
-  sessionID: string;
-  title: string;
-  projectDir: string;
-  turns: number;
-  dueAt: number;
+export type IssuesResult = {
+  /** Raw rows (IssueRow). */
+  issues: ReadonlyArray<{ id: string; status: string } & Record<string, unknown>>;
+  /** Projects that have agent-reported issues, with open and total counts. */
+  projects: ReadonlyArray<{ project_dir: string; open: number; total: number }>;
+  /** Open agent-reported issues per session, for the footer labels. */
+  counts: Record<string, number>;
 };
 
-export type DueEvent = {
-  sessionID: string;
-  title: string;
-  projectDir: string;
-  turns: number;
-  idleMinutes: number;
-};
+export type ReportedEvent = { sessionID: string; id: string };
+export type ChangedEvent = { id: string; status: string };
 
 export const SessionRetro = Rpc.define({
   id: "session-retro",
   methods: {
-    run: {
-      input: sessionInput,
-      output: {
-        type: "object",
-        properties: {
-          runID: { type: "string" },
-          ranAt: { type: "number" },
-          findings: { type: "number" },
-          report: { type: "string" },
-        },
-        required: ["runID", "ranAt", "findings", "report"],
-        additionalProperties: false,
-      },
-      errors: {
-        analysis_failed: {
-          type: "object",
-          properties: { message: { type: "string" } },
-          required: ["message"],
-          additionalProperties: false,
-        },
-      },
-    },
-    skip: { input: sessionInput, output: empty },
-    later: { input: sessionInput, output: empty },
-    policy: {
+    issues: {
       input: {
         type: "object",
         properties: {
+          status: { type: "string", enum: [...ISSUE_STATUSES, "all"] },
           projectDir: { type: "string" },
-          policy: { type: "string", enum: [...POLICIES] },
         },
-        required: ["projectDir", "policy"],
         additionalProperties: false,
       },
-      output: empty,
-    },
-    pending: {
-      input: empty,
       output: {
         type: "object",
         properties: {
-          sessions: {
-            type: "array",
-            items: {
-              type: "object",
-              properties: {
-                sessionID: { type: "string" },
-                title: { type: "string" },
-                projectDir: { type: "string" },
-                turns: { type: "number" },
-                dueAt: { type: "number" },
-              },
-              required: ["sessionID", "title", "projectDir", "turns", "dueAt"],
-              additionalProperties: false,
-            },
-          },
+          issues: { type: "array", items: { type: "object" } },
+          projects: { type: "array", items: { type: "object" } },
+          counts,
         },
-        required: ["sessions"],
+        required: ["issues", "projects", "counts"],
         additionalProperties: false,
       },
     },
-    settings: {
-      input: sessionInput,
-      output: {
+    resolve: {
+      input: {
         type: "object",
         properties: {
-          projectDir: { type: "string" },
-          policy: { type: "string", enum: [...POLICIES] },
-          idleMinutes: { type: "number" },
-          dbPath: { type: "string" },
+          id: { type: "string" },
+          status: { type: "string", enum: [...ISSUE_STATUSES] },
+          resolution: { type: "string" },
         },
-        required: ["projectDir", "policy", "idleMinutes", "dbPath"],
+        required: ["id", "status"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { counts },
+        required: ["counts"],
+        additionalProperties: false,
+      },
+      errors: notFound,
+    },
+    link: {
+      input: {
+        type: "object",
+        properties: { id: { type: "string" }, sessionID: { type: "string" } },
+        required: ["id", "sessionID"],
+        additionalProperties: false,
+      },
+      output: { type: "object", additionalProperties: false },
+      errors: notFound,
+    },
+    rules: {
+      input: {
+        type: "object",
+        properties: { days: { type: "number" } },
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { markdown: { type: "string" } },
+        required: ["markdown"],
         additionalProperties: false,
       },
     },
   },
   events: {
-    due: {
+    reported: {
       schema: {
         type: "object",
-        properties: {
-          sessionID: { type: "string" },
-          title: { type: "string" },
-          projectDir: { type: "string" },
-          turns: { type: "number" },
-          idleMinutes: { type: "number" },
-        },
-        required: ["sessionID", "title", "projectDir", "turns", "idleMinutes"],
+        properties: { sessionID: { type: "string" }, id: { type: "string" } },
+        required: ["sessionID", "id"],
+        additionalProperties: false,
+      },
+    },
+    /** An issue's status changed outside the TUI (the fix chat's resolve_issue tool). */
+    changed: {
+      schema: {
+        type: "object",
+        properties: { id: { type: "string" }, status: { type: "string" } },
+        required: ["id", "status"],
         additionalProperties: false,
       },
     },

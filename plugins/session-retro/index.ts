@@ -1,25 +1,15 @@
 import { Plugin } from "@opencode/plugin/effect";
 import type { Session } from "@opencode/schema/session";
-import { Cause, Effect, FiberMap, Schema, Stream } from "effect";
-import { buildPrompt, compressTranscript, parseAnalysis, type ContextMessage, type RuleHint } from "./analyze.ts";
+import { Cause, Effect, Schema, Stream } from "effect";
 import { openDb, type Db, type Outcome } from "./db.ts";
-import { SessionRetro, type DueEvent, type PendingSession, type Policy } from "./rpc.ts";
-import { formatRetroReport, type ReportFinding } from "./report.ts";
+import { FIX_TARGETS, ISSUE_KIND_HELP, ISSUE_KINDS, SEVERITIES, formatRuleSummary } from "./feedback.ts";
+import { SessionRetro, type ChangedEvent, type ReportedEvent } from "./rpc.ts";
 import { detect, hashInput, summarizeInput } from "./rules.ts";
 
 type Options = {
-  idleMinutes?: number;
-  /** Model for the LLM pass. Falls back to the session's own model, then the catalog default. */
-  analysisModel?: { providerID: string; id: string };
-  /** Upper bound for one analysis call, in seconds (default 180). */
-  analysisTimeoutSeconds?: number;
+  /** Record subagent sessions' turns and tool calls (default true). Reported issues are always recorded. */
   includeSubagents?: boolean;
   dbPath?: string | null;
-  /**
-   * Path to a custom analysis prompt template. `{{transcript}}` and `{{hints}}` are substituted;
-   * the JSON output-shape instructions are always appended so the parser and prompt stay in sync.
-   */
-  analysisPromptPath?: string | null;
 };
 
 type SessionState = {
@@ -29,7 +19,6 @@ type SessionState = {
   agent?: string;
 };
 
-type PendingRecord = { title: string; projectDir: string; dueAt: number };
 type EventData = {
   sessionID: string;
   parentID?: string;
@@ -41,8 +30,6 @@ type EventData = {
   cost?: number;
 };
 type RetroEvent = { type: string; location?: { directory: string }; data: EventData };
-
-const PENDING_PREFIX = "pending/";
 
 function defaultDbPath(): string {
   const xdg = Bun.env.XDG_DATA_HOME;
@@ -57,17 +44,40 @@ function errorMessage(cause: unknown): string {
 
 const QueryInput = Schema.Struct({
   sql: Schema.String.annotate({
-    description: "A single read-only SELECT or WITH statement against retro.db. Tables: session, turn, tool_call, friction, retro_run, policy. Views: v_worst_sessions, v_tool_error_rates, v_friction_by_type, v_harness_fixes.",
+    description: "A single read-only SELECT or WITH statement against retro.db. Tables: session, turn, tool_call, friction (source = 'rule' | 'agent' | legacy 'llm'; status = 'open' | 'resolved' | 'dismissed'). Views: v_open_issues, v_worst_sessions, v_tool_error_rates, v_friction_by_type, v_harness_fixes.",
   }),
 });
 
-const SummaryInput = Schema.Struct({
-  sessionID: Schema.optional(Schema.String).annotate({ description: "Session to summarise. Defaults to the calling session." }),
+const ReportInput = Schema.Struct({
+  kind: Schema.Literals(ISSUE_KINDS).annotate({
+    description: ISSUE_KINDS.map((k) => `${k}: ${ISSUE_KIND_HELP[k]}`).join("; "),
+  }),
+  what_happened: Schema.String.annotate({
+    description: "One or two sentences: what you tried, what happened instead, and the exact error or command if there was one.",
+  }),
+  severity: Schema.optional(Schema.Literals(SEVERITIES)).annotate({
+    description: "low = minor detour, medium = cost real time or tokens (default), high = blocked you or produced a wrong result.",
+  }),
+  why: Schema.optional(Schema.String).annotate({ description: "Your best guess at the root cause, if you have one." }),
+  fix_target: Schema.optional(Schema.Literals(FIX_TARGETS)).annotate({
+    description: "Where a fix most likely belongs in the harness.",
+  }),
+  suggested_fix: Schema.optional(Schema.String).annotate({ description: "A concrete change that would have prevented this." }),
 });
 
-const ContextInput = Schema.Struct({
-  runID: Schema.String.annotate({ description: "Retro run ID shown in an exported session-retro Markdown report." }),
+const ResolveInput = Schema.Struct({
+  resolution: Schema.String.annotate({ description: "One sentence on what changed (or why no fix is needed)." }),
+  status: Schema.optional(Schema.Literals(["resolved", "dismissed"])).annotate({
+    description: "resolved (default) once the fix is in; dismissed when the user decides no fix is needed.",
+  }),
 });
+
+const REPORT_DESCRIPTION = [
+  "Report friction in the agent harness so it can be fixed later. Call it as soon as you hit the problem, then carry on with the task; it returns immediately and does not ask the user anything.",
+  "Report when: a tool, CLI, MCP server or plugin errors or behaves unexpectedly; an instruction (AGENTS.md, skill, prompt) is missing, stale or contradictory; the user corrects you; a permission or sandbox rule blocks you; you need a capability that is not there; or you retry or work around something.",
+  "A user correction counts even while you are fixing it as part of the task, including review comments on your own output (for example 'remove that comment', 'don't use ticket names', 'DRY this'): it means guidance was missing, so report it as user_correction and put the missing rule in suggested_fix.",
+  "Do not report failures that are the subject of the task itself (for example a failing test you were asked to fix), or the same problem twice in one session.",
+].join(" ");
 
 export default Plugin.define({
   id: "session-retro",
@@ -75,12 +85,7 @@ export default Plugin.define({
     Effect.gen(function* () {
       // SAFETY: OpenCode validates plugin options from opencode.json before plugin setup.
       const options = ctx.options as Options;
-      const isNumber = Schema.is(Schema.Number);
-      const idleMinutes = isNumber(options.idleMinutes) && options.idleMinutes > 0 ? options.idleMinutes : 30;
-      const idleMs = idleMinutes * 60_000;
       const includeSubagents = options.includeSubagents !== false;
-      const analysisTimeoutMs =
-        (isNumber(options.analysisTimeoutSeconds) && options.analysisTimeoutSeconds > 0 ? options.analysisTimeoutSeconds : 180) * 1000;
       const dbPath = options.dbPath && options.dbPath.length > 0 ? options.dbPath : defaultDbPath();
 
       const db: Db = yield* Effect.acquireRelease(
@@ -88,21 +93,9 @@ export default Plugin.define({
         (d) => Effect.sync(() => d.close()),
       );
 
-      // Custom prompt template, read once at startup; a missing/unreadable file falls back to the default.
-      const promptTemplate: string | undefined = yield* Effect.gen(function* () {
-        const p = options.analysisPromptPath;
-        if (!p || p.length === 0) return undefined;
-        const text = yield* Effect.tryPromise(() => Bun.file(p).text());
-        return text;
-      }).pipe(
-        Effect.catch((e) => Effect.logWarning(`session-retro: analysisPromptPath unreadable, using default prompt`, errorMessage(e)).pipe(Effect.as(undefined))),
-      );
-
       const here = ctx.location.directory;
       const state = new Map<string, SessionState>();
       const ignored = new Set<string>(); // subagent sessions when includeSubagents=false
-      const timers = yield* FiberMap.make<string>();
-      const running = new Set<string>(); // sessions with an in-flight analysis
       // Effective tool ids visible to agents; refreshed whenever the tool registry is rebuilt.
       const knownTools = new Set<string>();
 
@@ -137,22 +130,23 @@ export default Plugin.define({
 
       // ---------- session bookkeeping ----------
 
-      const ensureSession = Effect.fn("retro.ensureSession")(function* (sessionID: string) {
+      // `force` writes the session row even for an ignored subagent (explicit issue reports); the
+      // subagent stays in `ignored`, so its turns and tool calls are still not recorded.
+      const ensureSession = Effect.fn("retro.ensureSession")(function* (sessionID: string, force = false) {
         const known = db.session(sessionID);
         if (known) {
           if (!includeSubagents && known.parent_id) {
             ignored.add(sessionID);
-            return false;
+            return force;
           }
           return true;
         }
         const info = yield* ctx.session.get({ sessionID: sid(sessionID) }).pipe(Effect.option);
         if (info._tag === "None") return false;
         const s = info.value;
-        if (!includeSubagents && s.parentID) {
-          ignored.add(sessionID);
-          return false;
-        }
+        const skip = !includeSubagents && Boolean(s.parentID);
+        if (skip) ignored.add(sessionID);
+        if (skip && !force) return false;
         db.upsertSession({
           id: s.id,
           parentId: s.parentID ?? null,
@@ -172,162 +166,6 @@ export default Plugin.define({
         return row === undefined || row.project_dir === here;
       };
 
-      // ---------- pending / policy in storage ----------
-
-      const setPending = (sessionID: string, record: PendingRecord) => ctx.storage.set(`${PENDING_PREFIX}${sessionID}`, record);
-      const clearPending = (sessionID: string) => ctx.storage.remove(`${PENDING_PREFIX}${sessionID}`);
-      const getPending = (sessionID: string) =>
-        ctx.storage.get(`${PENDING_PREFIX}${sessionID}`).pipe(
-          Effect.map((value) => {
-            // SAFETY: these records are only written above by setPending with the PendingRecord contract.
-            return (value as PendingRecord | undefined) ?? undefined;
-          }),
-        );
-
-      const listPending = Effect.gen(function* () {
-        const out: PendingSession[] = [];
-        let after: string | undefined;
-        do {
-          const page = yield* ctx.storage.scan({ prefix: PENDING_PREFIX, after, limit: 200 });
-          for (const entry of page.entries) {
-            const sessionID = entry.key.slice(PENDING_PREFIX.length);
-            // SAFETY: all entries under PENDING_PREFIX are written by setPending with this contract.
-            const rec = entry.value as PendingRecord;
-            out.push({
-              sessionID,
-              title: rec.title,
-              projectDir: rec.projectDir,
-              turns: db.turnsForSession(sessionID).length,
-              dueAt: rec.dueAt,
-            });
-          }
-          after = page.next;
-        } while (after);
-        return out;
-      });
-
-      const policyFor = (projectDir: string): Policy => db.policy(projectDir) ?? "ask";
-
-      // ---------- analysis ----------
-
-      const analyzeBody = Effect.fn("retro.analyze")(function* (sessionID: string, trigger: string) {
-        yield* ensureSession(sessionID);
-        // Only wait when we know the session is running; a bare wait on an idle session
-        // can hang indefinitely in the current server build.
-        const info = yield* ctx.session.get({ sessionID: sid(sessionID) });
-        const isRunning = info.time.idle === undefined || (info.time.idle < info.time.updated && info.outcome === undefined);
-        if (isRunning) {
-          const waited = yield* ctx.session.wait({ sessionID: sid(sessionID) }).pipe(Effect.timeoutOption("10 minutes"));
-          // Principle 3: never read session.context() while a turn is in flight.
-          if (waited._tag === "None") return yield* Effect.fail(new Error("session is still running; retro not started"));
-        }
-        const messages = yield* ctx.session.context({ sessionID: sid(sessionID) });
-        // SAFETY: session.context returns OpenCode context messages; transcript compression only consumes its documented variants.
-        const transcript = compressTranscript(messages as ReadonlyArray<ContextMessage>);
-        const turns = db.turnsForSession(sessionID);
-        const turnIndex = new Map(turns.map((t) => [t.id, t.idx + 1]));
-        const hints: RuleHint[] = db.ruleFrictionForSession(sessionID).map((f) => ({
-          type: f.type,
-          turn: f.turn_id ? (turnIndex.get(f.turn_id) ?? 0) : 0,
-          evidence: f.evidence ?? "",
-        }));
-        const prompt = buildPrompt(transcript, hints, promptTemplate);
-        // Prefer the configured analysis model, then the session's own model (the catalog default
-        // may be a provider the user cannot reach outside the TUI).
-        const modelRef = options.analysisModel
-          ? ({ providerID: options.analysisModel.providerID, id: options.analysisModel.id } as const)
-          : info.model
-            ? ({ providerID: info.model.providerID, id: info.model.id } as const)
-            : undefined;
-        const modelLabel = modelRef ? `${modelRef.providerID}/${modelRef.id}` : "default";
-        // SAFETY: modelRef comes from validated plugin options or the active OpenCode session model;
-        // the SDK's generated model parameter is not exported by the Effect plugin facade.
-        const generateInput = modelRef ? { prompt, model: modelRef as never } : { prompt };
-        const result = yield* ctx.generate
-          .text(generateInput)
-          .pipe(
-            Effect.timeoutOption(analysisTimeoutMs),
-            Effect.flatMap((r) =>
-              r._tag === "Some"
-                ? Effect.succeed(r.value)
-                : Effect.fail(new Error(`analysis model ${modelLabel} did not answer within ${Math.round(analysisTimeoutMs / 1000)}s`)),
-            ),
-          );
-        const parsed = parseAnalysis(result.text);
-        if (!parsed.ok) {
-          const runID = db.insertRun({ sessionId: sessionID, trigger, model: modelLabel, status: "parse_error", rawOutput: result.text, summary: parsed.error });
-          return { runID, findings: 0, summary: `Analysis output could not be parsed: ${parsed.error}` };
-        }
-        const runID = db.insertRun({ sessionId: sessionID, trigger, model: modelLabel, status: "ok", summary: parsed.value.summary, rawOutput: result.text });
-        for (const f of parsed.value.findings) {
-          const turn = turns[f.turn - 1];
-          db.insertFriction({
-            sessionId: sessionID,
-            turnId: turn?.id ?? null,
-            source: "llm",
-            type: f.type,
-            severity: f.severity,
-            evidence: f.evidence,
-            rootCause: f.root_cause,
-            fixTarget: f.harness_fix.target,
-            fixSuggestion: f.harness_fix.suggestion,
-            runId: runID,
-          });
-        }
-        return { runID, findings: parsed.value.findings.length, summary: parsed.value.summary, details: parsed.value.findings };
-      });
-
-      // One analysis per session at a time. `Effect.ensuring` (not try/finally inside the generator)
-      // releases the guard on failure, timeout and interruption alike.
-      const analyze = (sessionID: string, trigger: string) =>
-        Effect.suspend(() => {
-          if (running.has(sessionID)) return Effect.fail(new Error("analysis already running for this session"));
-          running.add(sessionID);
-          return analyzeBody(sessionID, trigger).pipe(Effect.ensuring(Effect.sync(() => running.delete(sessionID))));
-        });
-
-      const reportFor = (
-        result: { runID: string; findings: number; summary: string; details?: ReadonlyArray<ReportFinding> },
-        sessionID: string,
-      ) => {
-        const run = db.run(result.runID);
-        if (!run) throw new Error(`retro run ${result.runID} was not persisted`);
-        const rules = db.ruleFrictionForSession(sessionID);
-        return formatRetroReport({
-          findings: result.findings,
-          summary: result.summary,
-          details: result.details,
-          run,
-          session: db.session(sessionID),
-          rules,
-          dbPath,
-        });
-      };
-
-      // ---------- idle timer ----------
-
-      let emitDue: ((data: DueEvent) => Effect.Effect<void, unknown>) | undefined;
-
-      const onIdleFired = Effect.fn("retro.idle")(function* (sessionID: string) {
-        if (liveTurn(sessionID)) return;
-        const session = db.session(sessionID);
-        if (!session) return;
-        const record: PendingRecord = { title: session.title ?? sessionID, projectDir: session.project_dir, dueAt: Date.now() };
-        const policy = policyFor(session.project_dir);
-        if (policy === "never") return;
-        if (policy === "always") {
-          yield* analyze(sessionID, "auto").pipe(swallow("auto analysis"));
-          return;
-        }
-        yield* setPending(sessionID, record);
-        if (emitDue) yield* emitDue({ sessionID, title: record.title, projectDir: record.projectDir, turns: db.turnsForSession(sessionID).length, idleMinutes }).pipe(swallow("emit due"));
-      });
-
-      const startIdleTimer = (sessionID: string) =>
-        FiberMap.run(timers, sessionID, Effect.sleep(idleMs).pipe(Effect.andThen(onIdleFired(sessionID)), swallow("idle timer")));
-
-      const cancelIdleTimer = (sessionID: string) => FiberMap.remove(timers, sessionID);
-
       // ---------- turn lifecycle ----------
 
       const onTurnStarted = Effect.fn("retro.turnStarted")(function* (sessionID: string) {
@@ -335,7 +173,6 @@ export default Plugin.define({
         const s = stateFor(sessionID);
         s.turnId = db.openTurn(sessionID, Date.now());
         db.touchSession(sessionID, Date.now());
-        yield* cancelIdleTimer(sessionID);
       });
 
       const flushPermissionWaits = (s: SessionState, turnId: string) => {
@@ -344,28 +181,28 @@ export default Plugin.define({
         s.permissionAsk.clear();
       };
 
-      const onTurnEnded = Effect.fn("retro.turnEnded")(function* (sessionID: string, outcome: Outcome) {
-        if (!tracked(sessionID)) return;
-        const s = stateFor(sessionID);
-        const turnId = liveTurn(sessionID);
-        if (!turnId) return;
-        flushPermissionWaits(s, turnId);
-        s.toolStart.clear();
-        db.closeTurn(turnId, outcome, Date.now());
-        s.turnId = undefined;
+      const onTurnEnded = (sessionID: string, outcome: Outcome) =>
+        Effect.sync(() => {
+          if (!tracked(sessionID)) return;
+          const s = stateFor(sessionID);
+          const turnId = liveTurn(sessionID);
+          if (!turnId) return;
+          flushPermissionWaits(s, turnId);
+          s.toolStart.clear();
+          db.closeTurn(turnId, outcome, Date.now());
+          s.turnId = undefined;
 
-        const turn = db.turn(turnId);
-        if (turn) {
-          const calls = db.toolCalls(turnId);
-          const tools = knownTools;
-          const agent = s.agent ?? db.session(sessionID)?.agent ?? "";
-          const findings = detect(turn, calls, { agentP90: agent ? db.toolCallsP90ForAgent(agent) : undefined, availableTools: tools });
-          for (const f of findings) {
-            db.insertFriction({ sessionId: sessionID, turnId, source: "rule", type: f.type, severity: f.severity, evidence: f.evidence, fixTarget: f.fixTarget });
+          const turn = db.turn(turnId);
+          if (turn) {
+            const calls = db.toolCalls(turnId);
+            const tools = knownTools;
+            const agent = s.agent ?? db.session(sessionID)?.agent ?? "";
+            const findings = detect(turn, calls, { agentP90: agent ? db.toolCallsP90ForAgent(agent) : undefined, availableTools: tools });
+            for (const f of findings) {
+              db.insertFriction({ sessionId: sessionID, turnId, source: "rule", type: f.type, severity: f.severity, evidence: f.evidence, fixTarget: f.fixTarget });
+            }
           }
-        }
-        yield* startIdleTimer(sessionID);
-      });
+        });
 
       // ---------- hooks ----------
 
@@ -414,8 +251,8 @@ export default Plugin.define({
       // ---------- events ----------
 
       // The plugin is instantiated once per location and every instance sees the global event
-      // stream. Only the instance whose location owns the session records it, so counters and
-      // idle timers are not multiplied by the number of open projects.
+      // stream. Only the instance whose location owns the session records it, so counters are not
+      // multiplied by the number of open projects.
       const ownsEvent = (event: RetroEvent): boolean => {
         const data = event.data;
         const dir = event.location?.directory ?? data?.location?.directory ?? (data?.sessionID ? db.session(data.sessionID)?.project_dir : undefined);
@@ -496,17 +333,8 @@ export default Plugin.define({
               }
               return;
             }
-            case "session.viewed": {
-              const pending = yield* getPending(data.sessionID);
-              if (pending && emitDue) {
-                yield* emitDue({ sessionID: data.sessionID, title: pending.title, projectDir: pending.projectDir, turns: db.turnsForSession(data.sessionID).length, idleMinutes }).pipe(swallow("re-emit due"));
-              }
-              return;
-            }
             case "session.deleted": {
               state.delete(data.sessionID);
-              yield* cancelIdleTimer(data.sessionID);
-              yield* clearPending(data.sessionID);
               return;
             }
           }
@@ -525,67 +353,118 @@ export default Plugin.define({
 
       // ---------- RPC ----------
 
+      let emitReported: ((data: ReportedEvent) => Effect.Effect<void, unknown>) | undefined;
+      let emitChanged: ((data: ChangedEvent) => Effect.Effect<void, unknown>) | undefined;
+
       const registration = yield* ctx.rpc.register(SessionRetro, {
-        run: (input, call) =>
+        issues: (input) =>
+          Effect.sync(() => {
+            // SAFETY: SessionRetro validates RPC input against the issues schema.
+            const { status, projectDir } = input as { status?: "open" | "resolved" | "dismissed" | "all"; projectDir?: string };
+            return {
+              issues: db.issues({ status: status ?? "open", projectDir }),
+              projects: db.issueProjects(),
+              counts: db.openIssueCounts(),
+            };
+          }),
+        resolve: (input, call) =>
           Effect.gen(function* () {
-            // SAFETY: SessionRetro validates RPC input against the run schema.
-            const { sessionID } = input as { sessionID: string };
-            yield* cancelIdleTimer(sessionID);
-            yield* clearPending(sessionID);
-            const result = yield* analyze(sessionID, "manual").pipe(
-              Effect.mapError((e) => call.error("analysis_failed", errorMessage(e), { message: errorMessage(e) })),
-            );
-            const run = db.run(result.runID);
-            if (!run) {
-              const message = `retro run ${result.runID} was not persisted`;
-              return yield* Effect.fail(call.error("analysis_failed", message, { message }));
+            // SAFETY: SessionRetro validates RPC input against the resolve schema and status enum.
+            const { id, status, resolution } = input as { id: string; status: "open" | "resolved" | "dismissed"; resolution?: string };
+            if (!db.setIssueStatus(id, status, resolution)) {
+              const message = `no reported issue ${id}`;
+              return yield* Effect.fail(call.error("not_found", message, { message }));
             }
-            return { runID: result.runID, ranAt: run.ran_at, findings: result.findings, report: reportFor(result, sessionID) };
+            return { counts: db.openIssueCounts() };
           }),
-        skip: (input) =>
+        link: (input, call) =>
           Effect.gen(function* () {
-            // SAFETY: SessionRetro validates RPC input against the skip schema.
-            const { sessionID } = input as { sessionID: string };
-            yield* cancelIdleTimer(sessionID);
-            yield* clearPending(sessionID);
+            // SAFETY: SessionRetro validates RPC input against the link schema.
+            const { id, sessionID } = input as { id: string; sessionID: string };
+            if (!db.linkFixSession(id, sessionID)) {
+              const message = `no reported issue ${id}`;
+              return yield* Effect.fail(call.error("not_found", message, { message }));
+            }
             return {};
           }),
-        later: (input) =>
-          Effect.gen(function* () {
-            // SAFETY: SessionRetro validates RPC input against the later schema.
-            const { sessionID } = input as { sessionID: string };
-            yield* clearPending(sessionID);
-            // A live turn already cancelled the previous timer; onTurnEnded starts the next one.
-            if (!liveTurn(sessionID)) yield* startIdleTimer(sessionID);
-            return {};
-          }),
-        policy: (input) =>
+        rules: (input) =>
           Effect.sync(() => {
-            // SAFETY: SessionRetro validates RPC input against the policy schema and enum.
-            const { projectDir, policy } = input as { projectDir: string; policy: Policy };
-            db.setPolicy(projectDir, policy);
-            return {};
-          }),
-        pending: () => listPending.pipe(Effect.map((sessions) => ({ sessions }))),
-        settings: (input) =>
-          Effect.sync(() => {
-            // SAFETY: SessionRetro validates RPC input against the settings schema.
-            const { sessionID } = input as { sessionID: string };
-            const projectDir = db.session(sessionID)?.project_dir ?? ctx.location.directory;
-            return { projectDir, policy: policyFor(projectDir), idleMinutes, dbPath };
+            // SAFETY: SessionRetro validates RPC input against the rules schema.
+            const { days } = input as { days?: number };
+            const window = days && days > 0 ? days : 7;
+            return { markdown: formatRuleSummary(db.ruleSummary(Date.now() - window * 86_400_000), window) };
           }),
       }).pipe(Effect.orDie);
-      emitDue = (data) => registration.events.emit("due", data);
+      emitReported = (data) => registration.events.emit("reported", data);
+      emitChanged = (data) => registration.events.emit("changed", data);
 
       // ---------- tools ----------
 
       yield* ctx.tool.transform((draft) => {
         knownTools.clear();
         for (const t of draft.list()) knownTools.add(t.id);
+
+        // A direct tool, not a Code Mode catalog entry: reporting must cost one call, mid-task.
+        draft.add({
+          name: "report_issue",
+          description: REPORT_DESCRIPTION,
+          input: ReportInput,
+          options: { codemode: false },
+          execute: (input, tool) =>
+            Effect.gen(function* () {
+              yield* ensureSession(tool.sessionID, true);
+              // Events arrive asynchronously, so the turn may not be open yet; open it the same way
+              // execute.after does. Ignored subagents get no turn rows.
+              const s = stateFor(tool.sessionID);
+              const turnId = tracked(tool.sessionID) ? (liveTurn(tool.sessionID) ?? (s.turnId = db.openTurn(tool.sessionID, Date.now()))) : null;
+              const id = db.insertFriction({
+                sessionId: tool.sessionID,
+                turnId,
+                source: "agent",
+                type: input.kind,
+                severity: input.severity ?? "medium",
+                evidence: input.what_happened,
+                rootCause: input.why,
+                fixTarget: input.fix_target,
+                fixSuggestion: input.suggested_fix,
+              });
+              if (emitReported) yield* emitReported({ sessionID: tool.sessionID, id }).pipe(swallow("emit reported"));
+              return { content: `Recorded issue ${id}. Continue with the task.`, metadata: { title: `issue: ${input.kind}`, id } };
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Effect.succeed({
+                  content: `Could not record the issue (${Cause.pretty(cause).split("\n")[0]}). Continue with the task.`,
+                  metadata: { title: "issue not recorded", error: true },
+                }),
+              ),
+            ),
+        });
+
+        // Code Mode, not direct: only fix chats opened from /feedback need it, and their
+        // session instruction names it, so it costs nothing in every other session.
+        draft.add({
+          name: "resolve_issue",
+          description:
+            "Mark the reported harness issue linked to this fix session as resolved (or dismissed). Only call it after the user confirms the fix is done. Fails when the session was not opened from /feedback for an issue.",
+          input: ResolveInput,
+          options: { namespace: "retro", codemode: true },
+          execute: ({ resolution, status }, tool) =>
+            Effect.gen(function* () {
+              const issue = db.issueForFixSession(tool.sessionID);
+              if (!issue) {
+                return { content: "No reported issue is linked to this session; nothing was changed.", metadata: { title: "resolve issue", error: true } };
+              }
+              const next = status ?? "resolved";
+              db.setIssueStatus(issue.id, next, resolution);
+              if (emitChanged) yield* emitChanged({ id: issue.id, status: next }).pipe(swallow("emit changed"));
+              return { content: `Marked issue ${issue.id} as ${next}.`, metadata: { title: `issue ${next}`, id: issue.id } };
+            }),
+        });
+
         draft.add({
           name: "retro_query",
           description:
-            "Run a read-only SQL SELECT against the session-retro SQLite database of turns, tool calls and friction findings. Useful for finding harness (AGENTS.md/skill/prompt/permission) improvements from data. Try `select * from v_harness_fixes limit 20`.",
+            "Run a read-only SQL SELECT against the session-retro SQLite database of turns, tool calls, rule-detected friction and agent-reported issues. Useful for finding harness (AGENTS.md/skill/prompt/permission) improvements from data. Try `select * from v_open_issues limit 20`.",
           input: QueryInput,
           options: { namespace: "retro", codemode: true },
           execute: ({ sql }) =>
@@ -599,52 +478,6 @@ export default Plugin.define({
               } finally {
                 ro.close();
               }
-            }),
-        });
-
-        draft.add({
-          name: "retro_summary",
-          description: "Return the latest session-retro run and its findings for a session (defaults to the current session).",
-          input: SummaryInput,
-          options: { namespace: "retro", codemode: true },
-          execute: ({ sessionID }, tool) =>
-            Effect.sync(() => {
-              const id = sessionID ?? tool.sessionID;
-              const run = db.latestRun(id);
-              const rules = db.ruleFrictionForSession(id);
-              const out = {
-                sessionID: id,
-                run: run ?? null,
-                llmFindings: run ? db.frictionForRun(run.id) : [],
-                ruleFindings: rules,
-                turns: db.turnsForSession(id).length,
-              };
-              return { content: JSON.stringify(out, null, 2), metadata: { title: "retro summary", sessionID: id } };
-            }),
-        });
-
-        draft.add({
-          name: "retro_context",
-          description:
-            "Retrieve the recorded session, retro run, turns, summarized tool calls, and findings from the session-retro database using the run ID embedded in an exported Markdown report.",
-          input: ContextInput,
-          options: { namespace: "retro", codemode: true },
-          execute: ({ runID }) =>
-            Effect.sync(() => {
-              const run = db.run(runID);
-              if (!run) {
-                return { content: `No retro run found for ${runID}`, metadata: { title: "retro context", runID, error: true } };
-              }
-              const session = db.session(run.session_id);
-              const turns = db.turnsForSession(run.session_id).map((turn) => ({ ...turn, toolCalls: db.toolCalls(turn.id) }));
-              const out = {
-                run,
-                session: session ?? null,
-                turns,
-                llmFindings: db.frictionForRun(run.id),
-                ruleFindings: db.ruleFrictionForSession(run.session_id),
-              };
-              return { content: JSON.stringify(out, null, 2), metadata: { title: "retro context", runID, sessionID: run.session_id } };
             }),
         });
       });

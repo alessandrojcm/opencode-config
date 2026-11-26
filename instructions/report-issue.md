@@ -1,0 +1,3 @@
+# Report harness friction
+
+When the harness gets in your way, call `report_issue` at that moment and then carry on. That covers a tool or CLI that fails or behaves differently from its docs, guidance that is missing, stale or contradictory, a correction from the user, a permission or sandbox block, a missing capability, or a retry or workaround. A correction from the user counts even when fixing it is the task, as with review comments on your own code: each one marks guidance you didn't have, so report it with the rule you were missing. Don't report failures that are the work itself, such as the test you were asked to fix, and don't report the same problem twice. One accurate report with the exact error is worth more than several vague ones.
